@@ -1,0 +1,39 @@
+name: Price history (selected tickers)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tickers:
+        description: "Yahoo symbols, comma or space separated (e.g. GLD, TEVA.TA)"
+        required: true
+      history_period:
+        description: "History period (max, 10y, 5y ...)"
+        required: false
+        default: "max"
+
+concurrency:
+  group: price-history
+  cancel-in-progress: false
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Load price history
+        env:
+          ORDS_BASE: ${{ secrets.ORDS_BASE }}
+          ORDS_CLIENT_ID: ${{ secrets.ORDS_CLIENT_ID }}
+          ORDS_CLIENT_SECRET: ${{ secrets.ORDS_CLIENT_SECRET }}
+          TICKERS: ${{ github.event.inputs.tickers }}
+          HISTORY_PERIOD: ${{ github.event.inputs.history_period || 'max' }}
+        run: python load_history.py

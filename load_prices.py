@@ -4,7 +4,9 @@ Daily price and FX loader for the portfolio database.
 Flow:
   1. Get an OAuth token from ORDS (client credentials).
   2. Read the list of Yahoo symbols from the database (/loader/symbols).
-  3. Download daily prices from Yahoo via yfinance, in batches.
+  3. Download daily prices from Yahoo via yfinance, in batches. Symbols that return
+     nothing are tried once more. Futures (=F) ask for a month in the daily run and
+     keep the last bars, because Yahoo returns nothing for them with a 5d period.
   4. Send prices to the database (/loader/prices), in chunks.
   5. Read Bank of Israel representative rates and send them (/loader/fx): today's rates,
      plus the last FX_BACKFILL_DAYS days from the BOI series database, so a night
@@ -50,6 +52,9 @@ PERIOD = os.environ.get("HISTORY_PERIOD", "5d") or "5d"
 FULL_HISTORY_PERIOD = "3y"
 
 DOWNLOAD_BATCH = 50      # tickers per yfinance download call
+RETRY_WAIT_SEC = 20      # wait before the second try of symbols that returned nothing
+FUTURES_PERIOD = "1mo"   # futures in the daily run (Yahoo returns no bars for 5d)
+FUTURES_KEEP_BARS = 5    # last bars of a future that are sent in the daily run
 POST_CHUNK_ROWS = 5000   # price rows per POST to the database
 BOI_URL = "https://boi.org.il/PublicApi/GetExchangeRates"
 BOI_SERIES_URL = "https://edge.boi.gov.il/FusionEdgeServer/sdmx/v2/data/dataflow/BOI.STATISTICS/EXR/1.0/"
@@ -127,7 +132,8 @@ def frame_for(data, symbol, batch_size):
     return data[symbol]
 
 
-def download_prices(symbols, period):
+def download_pass(symbols, period, keep_bars=None):
+    """One download of the symbols, in batches. keep_bars: send only the last bars of each symbol."""
     rows, failed = [], []
     skipped_open = 0
     for i in range(0, len(symbols), DOWNLOAD_BATCH):
@@ -148,6 +154,8 @@ def download_prices(symbols, period):
                 continue
             df = df.dropna(subset=["Close"]).copy()
             df["Prev_Close"] = df["Close"].shift(1)
+            if keep_bars:
+                df = df.tail(keep_bars)
             open_date = open_session_date(sym)
             for dt, rec in df.iterrows():
                 d = pd.Timestamp(dt).strftime("%Y-%m-%d")
@@ -167,6 +175,30 @@ def download_prices(symbols, period):
         time.sleep(1)
     if skipped_open:
         print(f"Skipped {skipped_open} bars of sessions still open")
+    return rows, failed
+
+
+def download_with_retry(symbols, period, keep_bars=None):
+    """Download, then try once more the symbols that returned nothing."""
+    rows, failed = download_pass(symbols, period, keep_bars)
+    if failed:
+        print(f"Trying again: {failed}")
+        time.sleep(RETRY_WAIT_SEC)
+        more, failed = download_pass(failed, period, keep_bars)
+        rows += more
+    return rows, failed
+
+
+def download_prices(symbols, period):
+    # 31/12/2026 (user): Yahoo returns no bars for futures with a 5d period, so the daily run asks
+    # for a month and keeps the last bars. Any other period is asked as given.
+    futures = [s for s in symbols if s.endswith("=F")] if period == "5d" else []
+    others = [s for s in symbols if s not in set(futures)]
+    rows, failed = download_with_retry(others, period)
+    if futures:
+        f_rows, f_failed = download_with_retry(futures, FUTURES_PERIOD, FUTURES_KEEP_BARS)
+        rows += f_rows
+        failed += f_failed
     return rows, failed
 
 

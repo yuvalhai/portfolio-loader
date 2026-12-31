@@ -1,37 +1,29 @@
 """
-Diagnostic (manual run), 31/12/2026: what the history completion would load, per stock. The DB counts and undoes everything (src HISTCHK).
-The answer is written as one NEWS run row, so it can be read from the DB. The original diagnostic is in the git history.
+One-off run (diag.yml, started by hand): the history completion between the regular news runs, 31/12/2026.
+Loads the next stocks of the open stage (news_history.py), then lets the LIGHT models go on with the queue, current news first.
+The original TradingView diagnostic is in the git history (commit bda58e1).
 """
-import json
 import time
 
 import load_news as ln
 import news_history as nh
 
+TOTAL_SEC = 12 * 60         # the workflow is stopped after 15 minutes
+
 
 def main():
     t = time.time()
     ords = ln.Ords()
-    stocks = ords.get("news/symbols?src=HISTCHK")
-    out = []
-    for i in range(0, len(stocks), nh.CHUNK):
-        part = stocks[i:i + nh.CHUNK]
-        found, closed, failed = nh.collect(part, ln.log, t + 660)
-        out.extend("FAILED " + x for x in failed)
-        for s in part:
-            if s["id"] not in found:
-                out.append(f"{s['s']}: no answer")
-                continue
-            try:
-                r = ords.post("news/load", {"id": s["id"], "src": "HISTCHK", "stage": s["stage"],
-                                            "items": [{k: v for k, v in x.items() if k != "text"} for x in found[s["id"]]]})
-                out.append(json.dumps({"s": s["s"], "g": s["stage"], "r": r["result"], "c": r["cnt"]}))
-            except Exception as e:
-                out.append(f"{s['s']}: {str(e)[:200]}")
-        if closed:
-            out.append("CLOSED")
-            break
-    ords.post("news/run", {"status": "OK", "rows": 0, "failed": out, "message": f"DIAG2: count of the history, nothing loaded, {int(time.time() - t)}s"})
+    stats = {"new": 0, "bodies": 0, "headline_only": 0, "failed": [], "notes": [], "ai": 0, "ai_deep": 0, "ai_light": 0, "escalated": 0,
+             "no_summary": 0, "busy_skipped": 0}
+    try:
+        nh.load(ords, stats, 100, t + 8 * 60, ln.check, ln.save_text, ln.log)
+        ln.run_ai(ords, stats, t + TOTAL_SEC, "LIGHT", ln.GEMINI_MODELS_LIGHT)
+    except Exception as e:
+        stats["failed"].append(ln.leaf_errors(e)[:300])
+    ords.post("news/run", {"status": "PARTIAL" if stats["failed"] else "OK", "rows": stats.get("hist_new", 0), "failed": stats["failed"],
+                           "message": "HISTORY " + ". ".join(stats["notes"]) + f". bodies {stats['bodies']}, headline only {stats['headline_only']}, "
+                                      f"AI decided {stats['ai']}, {int(time.time() - t)}s"})
 
 
 if __name__ == "__main__":

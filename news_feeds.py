@@ -21,9 +21,7 @@ import httpx
 UA = {"User-Agent": "personal-news-reader/1.0", "Accept-Encoding": "gzip, deflate"}
 GAP = {"SEC": 0.25, "YAHOO": 1.0, "SA": 1.0}     # seconds between requests to one host
 OVERLAP = {"SEC": 3 * 86400, "YAHOO": 3 * 86400, "SA": 3 * 86400}   # re-read before the last scan (the DB ignores duplicates)
-FIRST_DAYS = 7                                   # first scan of a stock: look-back for the headline feeds
-SEC_FIRST_FROM = 1794873600                      # first scan of a stock, SEC: from 17/11/2026 00:00 UTC (when news stopped)
-SEC_NEW_STOCK_DAYS = 30
+FIRST_DAYS = 2                                   # first scan of a stock: look-back (user 31/12/2026: start from the last two days)
 MAX_TEXT = 12000                                 # the AI step reads 12,000 characters; more would only take DB space
 EXCERPT_NOTE = "\n[תקציר מהמקור בלבד, לא הידיעה המלאה.]"
 
@@ -72,7 +70,8 @@ SKIP_LINE = re.compile(
     r"^(exhibit|ex-?\s?99|for immediate release|immediate release|news release|press release|media release|earnings release|"
     r"contacts?\b|investor|media\b|source\b|page \d|www\.|http|tel\b|phone|e-?mail|table of contents|unaudited|"
     r"filed by|pursuant to|united states|securities and exchange|washington|form \d|not for (release|distribution)|"
-    r"this (press|news) release|cautionary|forward.looking|safe harbor|disclaimer|\(?(nyse|nasdaq|tsx|otc)|tsx|news\b.{0,12}$|to:|from:|re:|date:|dated?\b)", re.I)
+    r"this (press|news) release|cautionary|forward.looking|safe harbor|disclaimer|stock symbol|for (further|more) information|\(?\d{3}\)? ?[\d-]{3,}|\d+[\w-]* [\w. ]*(blvd|boulevard|street|avenue|road|suite|drive)|"
+    r"\(?(nyse|nasdaq|tsx|otc)|tsx|news\b.{0,12}$|to:|from:|re:|date:|dated?\b)", re.I)
 DATE_LINE = re.compile(r"^(\w+,?\s+)?(january|february|march|april|may|june|july|august|september|october|november|december|"
                        r"\d{1,2}[ ./-])[\w ,./-]{0,20}\d{4}\W*$", re.I)
 
@@ -185,6 +184,7 @@ def html_text(raw):
 
 
 OPEN_END = re.compile(r"\b(and|of|for|to|the|in|with|a|an|on|by|its|from|as|at|new|approximately|totaling|proposed)$|[,&-]$", re.I)
+DATELINE = re.compile(r"^.{3,70}(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2}, ?\d{4}", re.I)
 BODY_START = re.compile(r"^.{3,60}(\(|--|\u2013|\u2014|/)\s?(business wire|globe ?newswire|pr ?newswire)", re.I)
 
 
@@ -198,13 +198,14 @@ def headline(lines):
     while i < len(top):
         x = top[i]
         i += 1
-        if len(x) > 260 or BODY_START.search(x):
+        if len(x) > 260 or BODY_START.search(x) or len(x) > 100 and DATELINE.search(x):
             return None                       # the text itself has started: a release without a title
         if not usable(x) or x[0].isdigit() and len(x.split()) < 5:
             continue
         while i < len(top) and (len(x) < 60 or OPEN_END.search(x) or top[i][0].islower()):
             nxt = top[i]
-            if not usable(nxt) or len(x) + len(nxt) > 250 or nxt[0].isdigit() or nxt[0] in "\u2022-*\u00b7" or BODY_START.search(nxt):
+            if not usable(nxt) or len(x) + len(nxt) > 250 or nxt[0].isdigit() or nxt[0] in "\u2022-*\u00b7" \
+                    or BODY_START.search(nxt) or DATELINE.search(nxt):
                 break
             x += " " + nxt
             i += 1
@@ -283,7 +284,7 @@ class Sec:
         what = [SEC_ITEMS[x] for x in sorted(items) if x in SEC_ITEMS]
         if not title:
             title = f"{name}: " + (", ".join(dict.fromkeys(what)) or "report to the SEC") + f" (SEC form {form})"
-        elif "2.02" in items and not re.search(r"results|earnings", title, re.I):
+        elif "2.02" in items and not re.search(r"quarterly results|earnings|\bq[1-4]\b", title, re.I):   # so the EARNINGS rule finds it
             title += " (quarterly results)"
         return {"id": f"sec:{acc}", "t": title[:1000], "p": "sec", "pn": "SEC filing (company release)",
                 "u": base + acc + "-index.html", "pw": "N", "pm": None, "text": "\n\n".join(parts)[:MAX_TEXT]}
@@ -299,8 +300,6 @@ def collect(stocks, log, stats, deadline):
     def cutoff(src, s):
         if s.get("last"):
             return s["last"] - OVERLAP[src]
-        if src == "SEC":
-            return SEC_FIRST_FROM if s.get("since") else now - SEC_NEW_STOCK_DAYS * 86400
         return now - FIRST_DAYS * 86400
 
     def run(src, make):

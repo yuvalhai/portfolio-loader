@@ -1,103 +1,102 @@
 """
-Diagnostic (manual run): why is every TradingView call ~20 seconds?
-Times the same calls two ways: through the MCP Python client, and as plain JSON-RPC over HTTP.
-Uses (and safely rotates) the token stored in the DB, like load_news.py.
+Diagnostic (manual run, temporary): which free news feeds answer from the runner, what they return per ticker,
+and whether a story text comes with them. Writes one row to the load log and changes nothing else.
+The TradingView timing diagnostic that was here before is in the git history (commit 5ceb5ce).
 """
-import asyncio
 import json
 import re
 import time
+import xml.etree.ElementTree as ET
 
 import httpx
 
 import load_news as ln
 
-SYMBOL = "NASDAQ:AAPL"
+TICKERS = ["MSFT", "NVDA", "CRM", "OXY", "LMND", "TWST", "KDK", "AMPX", "EOSE", "LITE", "NTR", "ORA", "STNG", "BLDP"]
+UA = {"User-Agent": "personal-news-reader/1.0", "Accept-Encoding": "gzip, deflate"}
+out = []
 
 
-async def via_mcp(token):
-    headers = {"Authorization": f"Bearer {token.access_token}"}
-    async with httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(60, read=300)) as client:
-        t = time.time()
-        async with ln.streamable_http_client(ln.TV_MCP_URL, http_client=client) as streams:
-            async with ln.ClientSession(streams[0], streams[1]) as session:
-                await session.initialize()
-                tools = [x.name for x in (await session.list_tools()).tools]
-                print(f"MCP client: connect+initialize+list_tools {time.time() - t:.1f}s", flush=True)
-                name = next(x for x in tools if x.replace("-", "_").endswith("get_news"))
-                story = next(x for x in tools if x.replace("-", "_").endswith("get_news_story"))
-                search = next(x for x in tools if x.replace("-", "_").endswith("search_symbols"))
-
-                async def timed(label, tool, args):
-                    t = time.time()
-                    res = await session.call_tool(tool, args)
-                    print(f"MCP client: {label} {time.time() - t:.1f}s", flush=True)
-                    return res
-
-                for i in range(3):
-                    await timed(f"get_news limit 5 #{i + 1}", name, {"symbol": SYMBOL, "limit": 5})
-                res = await timed("get_news limit 25 offset 0", name, {"symbol": SYMBOL, "limit": 25, "offset": 0})
-                first_id = json.loads("".join(getattr(c, "text", "") for c in res.content))["data"]["headlines"][0]["id"]
-                for sym in ["NASDAQ:MSFT", "NYSE:XOM", "NASDAQ:AMD"]:
-                    await timed(f"get_news limit 25 {sym}", name, {"symbol": sym, "limit": 25, "offset": 0})
-                await timed("get_news_story", story, {"id": first_id})
-                await timed("search_symbols", search, {"query": "ATROB", "type_filter": "stock"})
-                time.sleep(0.6)   # like a blocking database call inside the loop (load_news.py does this)
-                await timed("get_news after a blocking pause", name, {"symbol": SYMBOL, "limit": 25, "offset": 0})
-                time.sleep(0.6)
-                await timed("get_news_story after a blocking pause", story, {"id": first_id})
-                return name
+def get(c, url):
+    t = time.time()
+    try:
+        r = c.get(url, follow_redirects=True)
+        return r.status_code, r.text, round(time.time() - t, 1)
+    except Exception as e:
+        return 0, f"{type(e).__name__}: {str(e)[:150]}", round(time.time() - t, 1)
 
 
-def via_raw(token, tool_name):
-    h = {"Authorization": f"Bearer {token.access_token}", "Content-Type": "application/json",
-         "Accept": "application/json, text/event-stream"}
-    c = httpx.Client(timeout=120)
-
-    def rpc(method, params, rid, extra=None):
-        t = time.time()
-        r = c.post(ln.TV_MCP_URL, headers={**h, **(extra or {})},
-                   content=json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}))
-        return r, time.time() - t
-
-    r, dt = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                               "clientInfo": {"name": "diag", "version": "1"}}, 1)
-    sid = r.headers.get("mcp-session-id")
-    print(f"RAW: initialize {dt:.1f}s status {r.status_code} type {r.headers.get('content-type')} session {bool(sid)}",
-          flush=True)
-    extra = {"mcp-session-id": sid} if sid else {}
-    c.post(ln.TV_MCP_URL, headers={**h, **extra},
-           content=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-    for i in range(3):
-        r, dt = rpc("tools/call", {"name": tool_name, "arguments": {"symbol": SYMBOL, "limit": 5}}, 10 + i, extra)
-        print(f"RAW: get_news #{i + 1} {dt:.1f}s status {r.status_code} type {r.headers.get('content-type')} "
-              f"bytes {len(r.content)}", flush=True)
+def rss(text):
+    rows = []
+    for it in ET.fromstring(text.encode()).iter("item"):
+        g = lambda k: (it.findtext(k) or "").strip()
+        src = next((x for x in it if x.tag.endswith("source") or x.tag.endswith("creator")), None)
+        rows.append({"t": g("title")[:110], "d": g("pubDate"), "len": len(re.sub("<[^>]+>", "", g("description"))),
+                     "l": g("link")[:120], "g": g("guid")[:60], "s": (src.text if src is not None else None)})
+    return rows
 
 
-def gemini_probe():
-    """Which Gemini models answer on this key (free tier)? One tiny request per candidate model."""
-    g = ln.Gemini()
-    r = g.client.get(f"{ln.GEMINI_URL}/models")
-    names = [m["name"].split("/", 1)[-1] for m in r.json().get("models", [])
-             if "generateContent" in m.get("supportedGenerationMethods", [])]
-    print("GEMINI models with generateContent:", ", ".join(names), flush=True)
-    body = {"contents": [{"role": "user", "parts": [{"text": 'Answer with JSON {"ok":true}'}]}],
-            "generationConfig": {"responseMimeType": "application/json"}}
-    for n in names:
-        if not re.search(r"flash|gemma|pro", n) or re.search(r"image|tts|live|audio|embedding", n):
+def feed(c, name, url_t, gap):
+    for s in TICKERS:
+        code, text, sec = get(c, url_t.format(s))
+        row = {"f": name, "s": s, "code": code, "sec": sec}
+        try:
+            items = rss(text)
+            row["n"] = len(items)
+            if items:
+                row["first"], row["last"] = items[0]["d"], items[-1]["d"]
+                row["avg_len"] = sum(i["len"] for i in items) // len(items)
+                row["ex"] = items[:3] if s in ("MSFT", "KDK", "TWST") else [i["t"] for i in items[:2]]
+        except Exception as e:
+            row["err"] = f"{type(e).__name__} {str(e)[:80]} | {text[:120]}"
+        out.append(row)
+        time.sleep(gap)
+        if code in (403, 429):
+            break
+
+
+def sec(c):
+    code, text, s = get(c, "https://www.sec.gov/files/company_tickers.json")
+    out.append({"f": "SEC map", "code": code, "sec": s, "n": len(text), "ex": None if code == 200 else text[:200]})
+    if code != 200:
+        return
+    ciks = {v["ticker"]: v["cik_str"] for v in json.loads(text).values()}
+    for t in TICKERS:
+        if t not in ciks:
+            out.append({"f": "SEC", "s": t, "err": "no CIK"})
             continue
-        t = time.time()
-        x = g.client.post(f"{ln.GEMINI_URL}/models/{n}:generateContent", json=body)
-        msg = "" if x.status_code == 200 else x.json().get("error", {}).get("message", x.text)[:120]
-        print(f"GEMINI {n}: {x.status_code} {time.time() - t:.1f}s {msg}", flush=True)
-        time.sleep(2)
+        code, text, s = get(c, f"https://data.sec.gov/submissions/CIK{ciks[t]:010d}.json")
+        row = {"f": "SEC", "s": t, "code": code, "sec": s}
+        if code == 200:
+            f = json.loads(text)["filings"]["recent"]
+            rows = [i for i in range(len(f["form"])) if f["form"][i] in ("8-K", "6-K")]
+            row["oct"] = sum(1 for i in rows if "2026-10-01" <= f["filingDate"][i] < "2026-11-01")
+            row["since_nov17"] = sum(1 for i in rows if f["filingDate"][i] >= "2026-11-17")
+            row["ex"] = [[f["form"][i], f["acceptanceDateTime"][i], f["items"][i], f["primaryDocument"][i]] for i in rows[:3]]
+            if rows:
+                i = rows[0]
+                base = f"https://www.sec.gov/Archives/edgar/data/{ciks[t]}/{f['accessionNumber'][i].replace('-', '')}/"
+                time.sleep(0.3)
+                code2, idx, _ = get(c, base + f["accessionNumber"][i] + "-index.html")
+                row["index"] = code2
+                row["docs"] = re.findall(r'<td scope="row">([^<]*)</td>\s*<td scope="row"><a href="([^"]+)"[^>]*>[^<]*</a>[^<]*(?:<[^>]*>[^<]*)*?</td>\s*<td scope="row">([^<]*)</td>', idx)[:4]
+        out.append(row)
+        time.sleep(0.3)
 
 
 def main():
-    if not ln.GEMINI_API_KEY:
-        print("GEMINI: GEMINI_API_KEY is not set in this workflow", flush=True)
-        return
-    gemini_probe()
+    ords = ln.Ords()
+    with httpx.Client(headers=UA, timeout=25) as c:
+        for f in (lambda: sec(c),
+                  lambda: feed(c, "Yahoo RSS", "https://feeds.finance.yahoo.com/rss/2.0/headline?s={}&region=US&lang=en-US", 1.0),
+                  lambda: feed(c, "SA RSS", "https://seekingalpha.com/api/sa/combined/{}.xml", 1.5),
+                  lambda: feed(c, "Nasdaq RSS", "https://www.nasdaq.com/feed/rssoutbound?symbol={}", 1.5)):
+            try:
+                f()
+            except Exception as e:
+                out.append({"err": f"{type(e).__name__}: {str(e)[:200]}"})
+    print(json.dumps(out)[:3000])
+    ords.post("news/run", {"status": "OK", "rows": 0, "failed": [json.dumps(o) for o in out], "message": "DIAG news sources"})
 
 
 if __name__ == "__main__":

@@ -55,8 +55,8 @@ ZACKS_TITLE = re.compile(
     r"|(^|: )(can|will|is|are|does|should|what|which|how|time|worth|reason)[^?]*\?\s*$"
     r"|(buy|sell|hold|invest|worth|buying|book profits|play the stock|investors (know|do))[^?]*\?\s*$", re.I)
 
-# 8-K items that carry no news by themselves: votes, by-laws, code of ethics, exhibits
-SEC_QUIET = {"5.07", "5.03", "5.05", "9.01"}
+# 8-K items that carry no news by themselves: votes, by-laws, employee plan blackout, code of ethics, exhibits
+SEC_QUIET = {"5.07", "5.03", "5.04", "5.05", "9.01"}
 SEC_ITEMS = {
     "1.01": "signs a material agreement", "1.02": "ends a material agreement", "1.03": "bankruptcy or receivership",
     "1.05": "material cybersecurity incident", "2.01": "completes an acquisition or a sale of assets",
@@ -72,7 +72,7 @@ SKIP_LINE = re.compile(
     r"^(exhibit|ex-?\s?99|for immediate release|immediate release|news release|press release|media release|earnings release|"
     r"contacts?\b|investor|media\b|source\b|page \d|www\.|http|tel\b|phone|e-?mail|table of contents|unaudited|"
     r"filed by|pursuant to|united states|securities and exchange|washington|form \d|not for (release|distribution)|"
-    r"this (press|news) release|\(?(nyse|nasdaq|tsx|otc)|tsx|news\b.{0,12}$|to:|from:|re:|date:|dated?\b)", re.I)
+    r"this (press|news) release|cautionary|forward.looking|safe harbor|disclaimer|\(?(nyse|nasdaq|tsx|otc)|tsx|news\b.{0,12}$|to:|from:|re:|date:|dated?\b)", re.I)
 DATE_LINE = re.compile(r"^(\w+,?\s+)?(january|february|march|april|may|june|july|august|september|october|november|december|"
                        r"\d{1,2}[ ./-])[\w ,./-]{0,20}\d{4}\W*$", re.I)
 
@@ -173,6 +173,9 @@ def seeking_alpha(host, s, cutoff):
 
 
 def html_text(raw):
+    raw = re.split(r"(?i)<text>", raw, maxsplit=1)[-1]        # without the document header (type, sequence, file name)
+    if re.search(r"(?i)<(p|div|br|table)\b", raw):
+        raw = re.sub(r"\s+", " ", raw)                        # in HTML a line of the file is not a line of the page
     raw = re.sub(r"(?is)<(script|style|head|ix:header)\b.*?</\1>", " ", raw)
     raw = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h[1-6]|table)>", "\n", raw)
     raw = re.sub(r"(?i)</t[dh]>", " ", raw)
@@ -181,23 +184,32 @@ def html_text(raw):
     return [x for x in lines if x]
 
 
+OPEN_END = re.compile(r"\b(and|of|for|to|the|in|with|a|an|on|by|its|from|as|at|new|approximately|totaling|proposed)$|[,&-]$", re.I)
+BODY_START = re.compile(r"^.{3,60}(\(|--|\u2013|\u2014|/)\s?(business wire|globe ?newswire|pr ?newswire)", re.I)
+
+
 def headline(lines):
-    """The title of a company release: the first line that reads like one. None when no line does."""
-    top = lines[:40]
-    for i, x in enumerate(top):
-        if SKIP_LINE.search(x) or DATE_LINE.search(x) or "@" in x or len(x) < 25:
+    """The title of a company release: the first lines that read like one. A title is often broken over several short lines.
+    None when no line does."""
+    def usable(x):
+        return not (SKIP_LINE.search(x) or DATE_LINE.search(x) or "@" in x or len(x) < 2)
+
+    top, i = lines[:40], 0
+    while i < len(top):
+        x = top[i]
+        i += 1
+        if len(x) > 260 or BODY_START.search(x):
+            return None                       # the text itself has started: a release without a title
+        if not usable(x) or x[0].isdigit() and len(x.split()) < 5:
             continue
-        # a release whose title is missing starts straight with "CITY, Date - ..."
-        if len(x) > 260 or re.match(r"^.{3,60}(\(|--|–|—|/)\s?(business wire|globe newswire|pr ?newswire)", x, re.I):
-            return None
-        if len(x.split()) < 5:
-            continue
-        # a title broken over two lines
-        nxt = top[i + 1] if i + 1 < len(top) else ""
-        if nxt and re.search(r"\b(and|of|for|to|the|in|with|a|an|on|by|its|from|as|at)$|[,&-]$", x) \
-                and len(x) + len(nxt) < 250 and not SKIP_LINE.search(nxt):
+        while i < len(top) and (len(x) < 60 or OPEN_END.search(x) or top[i][0].islower()):
+            nxt = top[i]
+            if not usable(nxt) or len(x) + len(nxt) > 250 or nxt[0].isdigit() or nxt[0] in "\u2022-*\u00b7" or BODY_START.search(nxt):
+                break
             x += " " + nxt
-        return x
+            i += 1
+        if len(x) >= 25 and len(x.split()) >= 5:
+            return x
     return None
 
 
@@ -267,7 +279,7 @@ class Sec:
             return None
         if title and SEC_NOISE.search(title) or not title and form == "6-K" and SEC_NOISE.search(parts[0][:3000]):
             return None
-        name = re.sub(r",? (inc|corp|corporation|company|ltd|plc|n\.v|s\.a|se|ag|oyj)\b\.?.*$", "", s.get("nm") or s["s"], flags=re.I)
+        name = re.sub(r",?( and)? (inc|corp|corporation|company|co|ltd|plc|n\.v|s\.a|se|ag|oyj)\b\.?.*$", "", s.get("nm") or s["s"], flags=re.I)
         what = [SEC_ITEMS[x] for x in sorted(items) if x in SEC_ITEMS]
         if not title:
             title = f"{name}: " + (", ".join(dict.fromkeys(what)) or "report to the SEC") + f" (SEC form {form})"

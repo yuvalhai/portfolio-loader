@@ -140,6 +140,11 @@ def link_provider(url, text):
     return host[:100], host[:100], False
 
 
+# Yahoo tickers whose feed also carries a foreign company with the same ticker (31/12/2026: the ROG feed brings Roche,
+# SIX: ROG). For these, only a story that names our company in the title or excerpt is kept.
+YAHOO_SHARED_TICKERS = {"ROG": re.compile(r"\brogers\b", re.I)}
+
+
 # ---------------- feeds ----------------
 def yahoo(host, s, cutoff):
     r = host.get(YAHOO_URL.format(s["y"]))
@@ -147,6 +152,9 @@ def yahoo(host, s, cutoff):
     for it in rss_items(r.content) if r else []:
         ts, title, text = unix(it["pubDate"]), clean(it["title"]), clean(it["description"])
         if not title or not ts or ts < cutoff or not it["guid"]:
+            continue
+        own = YAHOO_SHARED_TICKERS.get(s["y"].upper())
+        if own and not own.search(title + " " + text):
             continue
         url = it["link"].split("?")[0]
         pid, name, pay = link_provider(url, text)

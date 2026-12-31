@@ -1,11 +1,16 @@
 """
 Portfolio news loader (GitHub Actions).
+0. Since 31/12/2026 most of the news comes from free feeds (news_feeds.py: SEC filings, Yahoo, Seeking Alpha), because
+   TradingView limits its MCP server to a few dozen calls a day since 17/11/2026. Each run reads the feeds of
+   FEED_STOCKS_PER_RUN stocks. TradingView gets TV_CALLS_PER_RUN calls a run, headlines only (up to 200 a call, everything
+   since the last visit to the stock), mainly for analyst actions, which the free feeds hardly carry. No story text is
+   asked from TradingView any more, and no market or financial data (its MCP server stopped giving fundamentals).
+   PF_LOGIC 'News sources - free feeds'. What follows describes the TradingView part.
 1. Reads the TradingView refresh token from the DB (ORDS /loader/oauth_token/TRADINGVIEW).
 2. Refreshes it and saves the new one immediately (TradingView rotates refresh tokens).
 3. For every held/watched stock: fills a missing TV_SYMBOL, pulls new headlines from the
    TradingView MCP server and loads them to PF_NEWS_INBOX (stage 1, title rules run in the DB).
-   Overlap (user decision 12/10/2026): a regular run re-reads OVERLAP_SEC (two hours) before the last known
-   headline of the stock; the daily run (daily_due from the DB) re-reads OVERLAP_DAILY_SEC (one day), to catch
+   Overlap (user decision 12/10/2026): each visit re-reads OVERLAP_DAILY_SEC (one day) before the last one, to catch
    stories TradingView publishes late.
    Pace (user decision 13/10/2026): calls start MIN_CALL_GAP apart (70% of the earlier pace), WORKERS in flight.
    A 429 breaks the connection: the run waits TV_429_WAIT and reconnects. That wait is a note, not a failure, and
@@ -47,6 +52,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 
 import httpx
+import news_feeds
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -58,13 +64,15 @@ TV_MCP_URL = "https://mcp.tradingview.com/mcp"
 TV_TOKEN_URL = "https://www.tradingview.com/mcp/oauth/token"
 PROVIDER = "TRADINGVIEW"
 
-STOCKS_PER_RUN = 50           # rotation: each run takes the stocks scanned longest ago (held first)
-FIRST_RUN_DAYS = 2            # look-back for a stock with no news in the DB yet
-HEAD_BUDGET_SEC = 15 * 60     # safety net only: pass 1 (headlines) must end by then
-RUN_BUDGET_SEC = 25 * 60      # safety net only: pass 2 (story bodies) stops here; the rest waits for the next run
-OVERLAP_SEC = 2 * 3600        # regular run: re-read two hours before the last known headline (duplicates are ignored by the DB)
-OVERLAP_DAILY_SEC = 86400     # daily run: re-read one day before it, to catch stories published late
-PAGE = 25
+FEED_STOCKS_PER_RUN = 160     # free feeds: the stocks read longest ago; every stock about 4 times a day
+FEED_BUDGET_SEC = 12 * 60     # safety net only: reading the free feeds must end by then
+TV_CALLS_PER_RUN = 3          # 12 runs a day = 36 of the 50 daily TradingView calls; the rest is left for the user's own chats
+TV_ANALYST_DAYS = 45          # TradingView headlines: analyst actions are taken up to this many days back (they expire after 60)
+TV_NEWS_DAYS = 7              # ... and any other story only this many days back
+TV_FIN_ENABLED = False        # market cap and fundamentals: not given by the TradingView MCP server any more
+HEAD_BUDGET_SEC = 25 * 60     # safety net only: the feeds and TradingView together must end by then
+OVERLAP_DAILY_SEC = 86400     # re-read one day before the last visit, to catch stories published late (the DB ignores duplicates)
+PAGE = 200                    # one call brings everything TradingView keeps for the stock (its cap is 200)
 MAX_HEADLINES = 200
 MIN_CALL_GAP = 2.0            # 30 calls/minute (user decision 02/11/2026, TradingView suspends MCP access); was 1.2 from 30/10, 1.0 from 13/10, 0.875 on 12/10, 0.7 before
 WORKERS = 6                   # TradingView calls in flight at the same time
@@ -85,7 +93,7 @@ SCANNER_GAP = 3.0             # seconds between TradingView scanner calls (the s
 SCANNER_429_WAIT = 60         # a 429 from the scanner: wait this long and retry once
 SCANNER_TOOLS = ("get_symbol_data_batch", "get_financial_history")
 _scan = {"last": 0.0, "blocked": False}   # shared by all Tv sessions of the run
-_tv = {"blocked": False, "overlap": OVERLAP_SEC, "why": "TradingView 429"}   # blocked: a repeated 429 stopped TradingView work for this run
+_tv = {"blocked": False, "overlap": OVERLAP_DAILY_SEC, "why": "TradingView 429"}   # blocked: a repeated 429 stopped TradingView work for this run
 # 30/10/2026 (user): TradingView suspends the account's MCP access (TOOL_QUOTA_EXCEEDED, "until 00:00 UTC").
 # The first such answer stops all TradingView calls for the rest of the run, instead of failing every job.
 TV_SUSPENDED = "TOOL_QUOTA_EXCEEDED"
@@ -289,8 +297,8 @@ class Tv:
         text = "".join(getattr(c, "text", "") for c in res.content)
         if res.isError:
             raise RuntimeError(text[:300])
-        data = json.loads(text)
-        return mcp_payload(data)
+        # 31/12/2026: TradingView adds a second text after the JSON for some stocks (MSFT, GOOGL, CRM, ZS); only the JSON is read
+        return mcp_payload(json.JSONDecoder().raw_decode(text.lstrip())[0])
 
     async def resolve(self, symbol):
         data = await self.call("search_symbols", {"query": symbol, "type_filter": "stock"})
@@ -299,8 +307,9 @@ class Tv:
         cands.sort(key=lambda c: US_EXCHANGES.index(c["exchange"]))
         return cands[0]["symbol"] if cands else None
 
-    async def headlines(self, tv_symbol, since):
-        cutoff = (since - _tv["overlap"]) if since else (time.time() - FIRST_RUN_DAYS * 86400)
+    async def headlines(self, tv_symbol, last):
+        """Headlines since the last TradingView visit to the stock (one call)."""
+        cutoff = max((last - _tv["overlap"]) if last else 0, time.time() - TV_ANALYST_DAYS * 86400)
         out, offset = [], 0
         while offset < MAX_HEADLINES:
             data = await self.call("get_news", {"symbol": tv_symbol, "limit": PAGE, "offset": offset})
@@ -627,14 +636,48 @@ async def do_head(ords, tv, s, stats, bodies):
             return
         check(await asyncio.to_thread(ords.post, "news/tv", {"id": s["id"], "tv": s["tv"]}), "news/tv")
         stats["tv_filled"] += 1
-    items = [to_item(h) for h in await tv.headlines(s["tv"], s.get("since"))]
+    try:
+        items = tv_filter([to_item(h) for h in await tv.headlines(s["tv"], s.get("last"))])
+    except RuntimeError as e:
+        if "does not cover" not in str(e):
+            raise
+        items = []      # TradingView has no news for this stock: marked as visited, so it does not stay first in the queue
+        stats["notes"].append(f"TradingView has no news feed for {s['s']}")
+    stats["tv_visited"] += 1
     res = check(await asyncio.to_thread(ords.post, "news/load", {"id": s["id"], "items": items}), "news/load")
     if (res.get("result") or {}).get("status") != "OK":
         raise RuntimeError(f"news/load: {res}")
     stats["headlines"] += len(items)
     stats["new"] += res["result"].get("new", 0)
+    # no story text from TradingView (a call per story): the headline is the text; analyst actions are all in the headline
     for nid in res.get("need_body") or []:
-        bodies.append(Job("BODY", s, nid))
+        check(await asyncio.to_thread(ords.post, "news/body", {"news_id": nid, "headline_only": "Y"}), "news/body")
+        stats["headline_only"] += 1
+
+
+ANALYST_TITLE = re.compile(r"price target|upgrade|downgrade|initiat|reiterat|maintain|overweight|underweight|outperform|"
+                           r"underperform|equal.?weight|market perform|sector perform|(buy|sell|hold|neutral) rating|"
+                           r"rating (on|to|at)|is resumed|resumes coverage|^cut to|cut to (hold|sell|neutral)|raised to (buy|hold)", re.I)
+FIRM = re.compile(r" by ([A-Z][\w.&' -]+)$|^([A-Z][\w.&' -]+?) (?:maintains|reiterates|raises|lowers|cuts|upgrades|downgrades|"
+                  r"initiates|resumes|assumes|adjusts|sets|keeps|starts|trims|boosts|increases|decreases|hikes)\b")
+
+
+def tv_filter(items):
+    """Stories of the last TV_NEWS_DAYS, and older analyst actions. Of the older actions of one firm only the newest stays
+    (with its second headline of the same days), because the record of a firm must end with its latest action."""
+    now, out, newest = time.time(), [], {}
+    for it in sorted(items, key=lambda x: -(x["ts"] or 0)):
+        ts, title = it["ts"] or 0, it["t"] or ""
+        analyst = bool(ANALYST_TITLE.search(title))
+        m = FIRM.search(title) if analyst else None
+        firm = norm(m.group(1) or m.group(2))[:8] if m else None
+        old = ts < now - TV_NEWS_DAYS * 86400
+        if old and (not analyst or not firm or newest.get(firm, ts) - ts > 2 * 86400):
+            continue
+        if firm:
+            newest.setdefault(firm, ts)
+        out.append(it)
+    return out
 
 
 async def do_body(ords, tv, job, stats):
@@ -694,9 +737,9 @@ async def process(ords, token, queue, bodies, stats, deadline):
                                 queue.insert(0, job)   # not done: waits for the next run
                                 if not _tv["blocked"]:
                                     _tv["blocked"] = True
-                                    _tv["why"] = "TradingView suspended MCP access"
-                                    stats["failed"].append(f"TradingView suspended MCP access: TradingView stopped for "
-                                                           f"this run, {len(queue)} jobs wait. {str(e)[:200]}")
+                                    _tv["why"] = "TradingView quota used up"
+                                    # 31/12/2026: the daily quota is small and shared with the user's chats: a note, not a failure
+                                    stats["notes"].append(f"TradingView quota used up: {len(queue)} stocks wait for the next run")
                                     log("TradingView suspended MCP access - TradingView stopped for this run")
                                 return
                             what = job.stock["s"] + (f" body {job.news_id}" if job.news_id else "")
@@ -888,54 +931,82 @@ def fin_plan(ords):
     return plan
 
 
+def load_feeds(ords, stats, t0):
+    """The free feeds: headlines and texts of the stocks read longest ago."""
+    stocks = ords.get(f"news/symbols?limit={FEED_STOCKS_PER_RUN}&src=FEED")
+    log(f"free feeds: {len(stocks)} stocks")
+    found = news_feeds.collect(stocks, log, stats, t0 + FEED_BUDGET_SEC)
+    t = time.time()
+    texts = {}
+    for s in stocks:
+        if s["id"] not in found:
+            continue
+        items = sorted(found[s["id"]], key=lambda x: x["ts"])
+        texts.update({i["id"]: i["text"] for i in items if i.get("text")})
+        try:
+            res = check(ords.post("news/load", {"id": s["id"], "src": "FEED",
+                                                "items": [{k: v for k, v in i.items() if k != "text"} for i in items]}), "news/load")
+            if (res.get("result") or {}).get("status") != "OK":
+                raise RuntimeError(f"news/load: {res}")
+            stats["headlines"] += len(items)
+            stats["new"] += res["result"].get("new", 0)
+            stats["feed_stocks"] += 1
+            for nid in res.get("need_body") or []:
+                save_text(ords, nid, texts, stats)
+        except Exception as e:
+            stats["failed"].append(f"{s['s']}: {leaf_errors(e)[:200]}")
+    log(f"free feeds: {stats['feed_stocks']} stocks loaded in {int(time.time() - t)}s, {stats['new']} new")
+    return texts
+
+
+def save_text(ords, news_id, texts, stats):
+    if texts.get(news_id):
+        check(ords.post("news/body", {"news_id": news_id, "text": texts[news_id]}), "news/body")
+        stats["bodies"] += 1
+    else:
+        check(ords.post("news/body", {"news_id": news_id, "headline_only": "Y"}), "news/body")
+        stats["headline_only"] += 1
+
+
+def load_tradingview(ords, stats, t0):
+    """The small TradingView quota: headlines of the stocks waiting longest (a held stock counts 4 times its wait)."""
+    token = TvToken(ords)
+    token.refresh()
+    try:
+        stocks = ords.get(f"news/symbols?limit={TV_CALLS_PER_RUN}&src=TV")
+        heads = [Job("HEAD", s) for s in stocks]
+        run_queue(ords, token, heads, [], stats, t0 + HEAD_BUDGET_SEC)
+        if TV_FIN_ENABLED and not _tv["blocked"]:
+            plan = fin_plan(ords)
+            if plan is None or plan.get("daily_due"):
+                universe = (plan or {}).get("universe") or stocks
+                load_market_data(ords, token, universe, stats)
+                load_fin_data(ords, token, universe, stats, due=(plan or {}).get("items") if plan else None)
+    finally:
+        # 30/10/2026: a rotated refresh token not saved yet gets its last tries; losing it needs a manual reconnect
+        if token.unsaved and not token.save(TOKEN_SAVE_END_WAITS):
+            raise SystemExit("The new TradingView refresh token could not be saved in the DB; reconnect TradingView.")
+
+
 def main():
     t0 = time.time()
     ords = Ords()
     stats = {"headlines": 0, "new": 0, "bodies": 0, "tv_filled": 0, "caps": 0, "failed": [], "t_story": 0.0,
              "t_ords": 0.0, "ai": 0, "ai_deep": 0, "ai_light": 0, "escalated": 0, "no_summary": 0,
-             "busy_skipped": 0, "notes": [], "fin_snap": 0, "fin_hist": 0, "gone": 0, "too_big": 0}
+             "busy_skipped": 0, "notes": [], "fin_snap": 0, "fin_hist": 0, "gone": 0, "too_big": 0,
+             "headline_only": 0, "feed_stocks": 0, "tv_visited": 0, "feeds": {}}
     status, message = "OK", ""
-    bodies = []
-    token = None
     try:
-        token = TvToken(ords)
-        token.refresh()
-        # the daily plan is read before the headlines: the daily run re-reads a full day of headlines
-        plan = fin_plan(ords)
-        if plan is not None and plan.get("daily_due"):
-            _tv["overlap"] = OVERLAP_DAILY_SEC
-            stats["notes"].append("daily run (headline overlap one day)")
-        # stories of earlier runs still without text (any stock) come first (user decision 13/10/2026)
+        texts = load_feeds(ords, stats, t0)
         try:
-            pending = [Job("BODY", {"s": p["s"]}, p["n"]) for p in ords.get("news/pending_bodies")]
-        except httpx.HTTPStatusError:
-            pending = []
-        if pending:
-            log(f"{len(pending)} stories from earlier runs still without text: fetched first")
-            run_queue(ords, token, pending, bodies, stats, t0 + HEAD_BUDGET_SEC)
-        stocks = ords.get(f"news/symbols?limit={STOCKS_PER_RUN}")
-        log(f"{len(stocks)} stocks, headline overlap {_tv['overlap'] // 3600}h")
-        heads = [Job("HEAD", s) for s in stocks]
-        run_queue(ords, token, heads, bodies, stats, t0 + HEAD_BUDGET_SEC)
-        if _tv["blocked"]:
-            stats["notes"].append(f"market and financial data: skipped ({_tv['why']})")
-        elif plan is not None and plan.get("daily_due") is False:
-            stats["notes"].append("market and financial data: not due (daily)")
-        else:
-            universe = (plan or {}).get("universe") or stocks
-            load_market_data(ords, token, universe, stats)
-            load_fin_data(ords, token, universe, stats, due=(plan or {}).get("items") if plan else None)
-        if heads:
-            why = _tv["why"] if _tv["blocked"] else "time budget"
-            message += f"Headlines not reached for {len(heads)} stocks ({why}). "
-        log(f"headlines done: {stats['headlines']} read, {stats['new']} new, {len(bodies)} bodies to fetch")
-        run_queue(ords, token, bodies, bodies, stats, t0 + RUN_BUDGET_SEC)
-        if bodies:
-            message += f"{len(bodies)} bodies left for the next run. "
-        if stats["gone"]:
-            stats["notes"].append(f"{stats['gone']} stories no longer on TradingView (404/410): discarded")
-        if stats["too_big"]:
-            stats["notes"].append(f"{stats['too_big']} stories over the 1MB TradingView limit: headline kept as text")
+            load_tradingview(ords, stats, t0)
+        except SystemExit as e:             # TradingView refused the login: the free feeds and the AI step go on
+            status, message = "ERROR", str(e) + " "
+        except Exception as e:
+            stats["failed"].append(f"TradingView: {leaf_errors(e)[:200]}")
+        # stories of a run that was cut short, still without text
+        for p in ords.get("news/pending_bodies"):
+            save_text(ords, p["n"], texts, stats)
         ai_start = time.time()
         run_ai(ords, stats, ai_start + min(AI_DEEP_MAX_SEC, AI_BUDGET_SEC), "DEEP", GEMINI_MODELS_DEEP)
         run_ai(ords, stats, ai_start + AI_BUDGET_SEC, "LIGHT", GEMINI_MODELS_LIGHT)
@@ -945,18 +1016,12 @@ def main():
         status, message = "ERROR", str(e)
     except Exception as e:
         status, message = "ERROR", leaf_errors(e)[:500]
-    # 30/10/2026: a rotated refresh token not saved yet gets its last tries; losing it needs a manual reconnect
-    if token is not None and token.unsaved and not token.save(TOKEN_SAVE_END_WAITS):
-        status = "ERROR"
-        message = ("The new TradingView refresh token could not be saved in the DB; reconnect TradingView. "
-                   + message)
     if status == "OK" and stats["failed"]:
         status = "PARTIAL"
-    n = max(stats["bodies"], 1)
-    summary = (f"headlines {stats['headlines']}, new {stats['new']}, bodies {stats['bodies']} "
-               f"(avg TradingView {stats['t_story'] / n:.1f}s, DB {stats['t_ords'] / n:.1f}s), "
-               f"tv filled {stats['tv_filled']}, market data {stats['caps']}, "
-               f"fin snapshot {stats['fin_snap']}, fin history {stats['fin_hist']}, AI decided {stats['ai']} "
+    feeds = ", ".join(f"{k} {v}" for k, v in stats["feeds"].items())
+    summary = (f"headlines {stats['headlines']}, new {stats['new']}, bodies {stats['bodies']}, "
+               f"headline only {stats['headline_only']}, stocks {stats['feed_stocks']} (items: {feeds}), "
+               f"TradingView stocks {stats['tv_visited']}, tv filled {stats['tv_filled']}, AI decided {stats['ai']} "
                f"(deep {stats['ai_deep']}, light {stats['ai_light']}, escalated {stats['escalated']}, "
                f"busy skipped {stats['busy_skipped']}, no summary {stats['no_summary']}), "
                f"{int(time.time() - t0)}s. {message}").strip()
